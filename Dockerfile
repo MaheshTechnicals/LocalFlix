@@ -2,7 +2,7 @@
 #   docker build -t localflix .
 #   docker run -d --name localflix -p 8000:8000 -v /path/to/videos:/media -v localflix-data:/data localflix
 # On Linux, `--network host` lets the banner show your real LAN address and enables mDNS.
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg \
