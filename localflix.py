@@ -4112,6 +4112,10 @@ class TranscodeJob:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def was_killed(self) -> bool:
+        """Stopped from outside (by us, or by Android with SIGKILL/SIGTERM): says nothing about the encoder itself."""
+        return self.killed or self.returncode in (-9, -15)
+
     def kill(self) -> None:
         self.killed = True
         if self.proc is not None:
@@ -4571,7 +4575,7 @@ class HlsSession:
                     # an encoder that was killed half-way (Android does that) is simply restarted; one that
                     # produces nothing at all doesn't work here
                     if rendition == "video" and self.video_mode == "transcode" and self.hw and not self.sw_fallback \
-                            and job.head < job.start_seg:
+                            and job.head < job.start_seg and not job.was_killed():
                         if self.video_served:
                             # the player still uses the hardware encoder's init segment: it has to start a new session
                             self.manager.sw_items.add(self.item_id)
@@ -4640,7 +4644,8 @@ class HlsSession:
                 job = self.jobs.get(rendition)
                 if job is not None and job.finished and job.returncode not in (0, None):
                     failures += 1
-                    if rendition == "video" and self.video_mode == "transcode" and self.hw and not self.sw_fallback:
+                    if rendition == "video" and self.video_mode == "transcode" and self.hw and not self.sw_fallback \
+                            and not job.was_killed():
                         log.warning("HW encoder %s failed (%s) — falling back to software", self.hw,
                                     " ".join(job.stderr)[-200:])
                         self.sw_fallback = True
@@ -8411,11 +8416,32 @@ class TestServerAPI(unittest.TestCase):
     def test_05b_stream_survives_trouble(self) -> None:
         if not self.has_ff:
             self.skipTest("ffmpeg missing")
-        s = self._transcode_session()
+        self._survives_trouble(self._transcode_session())
+
+    def test_05d_killed_hw_encoder_is_not_broken(self) -> None:
+        if not self.has_ff:
+            self.skipTest("ffmpeg missing")
+        ff = self.app.ff
+        ff.hw_args = lambda *a, **k: ([], ["-c:v", "libx264", "-preset", "ultrafast"], "format=yuv420p")  # type: ignore
+        try:
+            s = self._transcode_session()
+            s.hw = "fake"
+            self._survives_trouble(s)
+            self.assertFalse(s.sw_fallback)
+            self.assertNotIn(s.item_id, self.app.hls.sw_items)
+        finally:
+            del ff.hw_args
+
+    def _survives_trouble(self, s: HlsSession) -> None:
         try:
             self.assertTrue(s.get_segment("video", 0))
             # Android killed the encoder half-way: the next segment still arrives
-            s.jobs["video"].kill()
+            job = s.jobs["video"]
+            job.kill()
+            while not job.finished:
+                time.sleep(0.02)
+            # as seen when it dies before the server has counted its first segment
+            job.killed, job.returncode, job.head = False, -9, job.start_seg - 1
             shutil.rmtree(s.dir / "video")
             self.assertTrue(s.get_segment("video", 1))
             # disk (almost) full: what was watched goes, what the player needs next stays
