@@ -81,8 +81,7 @@ if sys.version_info < (3, 10):  # noqa: UP036  # pragma: no cover
 
 # ===== SECTION: constants =====
 APP_NAME = "LocalFlix"
-VERSION = "1.4.2"
-SCHEMA_VERSION = 4
+VERSION = "1.4.3"
 HLSJS_VERSION = "1.7.4"  # resolved from the npm registry on 2026-11-21
 HLSJS_SHA384 = "p9vgU/7IYJWd3I4STrtqxqR/2cAQlhIX7D/HrTnIMEjjcUox165b7se7sxmm3zDg"
 HLSJS_URLS = [
@@ -396,6 +395,7 @@ class ChildRegistry:
             self._procs.discard(p)
 
     def kill_all(self) -> None:
+        BACKGROUND.set_paused(False)  # a frozen process can't react to SIGTERM
         with self._lock:
             procs = list(self._procs)
             self._procs.clear()
@@ -406,9 +406,42 @@ class ChildRegistry:
 CHILDREN = ChildRegistry()
 
 
+class BackgroundGate:
+    """Freezes long background jobs (seek previews, keyframe scans) while somebody is watching, so they never
+    compete with the stream for CPU, storage and heat. They continue where they stopped."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen] = set()
+        self.paused = False
+
+    def add(self, p: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.add(p)
+            if self.paused:
+                _suspend(p, True)
+
+    def remove(self, p: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(p)
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            if paused == self.paused:
+                return
+            self.paused = paused
+            for p in self._procs:
+                if p.poll() is None:
+                    _suspend(p, paused)
+
+
+BACKGROUND = BackgroundGate()
+
+
 def run_capture(args: list[str], timeout: float = 60, low_priority: bool = False,
-                input_bytes: bytes | None = None) -> tuple[int, bytes, bytes]:
-    """Run a command (list form, never a shell) and capture output; killable on shutdown."""
+                input_bytes: bytes | None = None, background: bool = False) -> tuple[int, bytes, bytes]:
+    """Run a command (list form, never a shell) and capture output; killable on shutdown.
+    ``background`` jobs are frozen while a stream is active (that time doesn't count towards ``timeout``)."""
     try:
         p = subprocess.Popen(args, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs(low_priority))
@@ -417,13 +450,25 @@ def run_capture(args: list[str], timeout: float = 60, low_priority: bool = False
     if low_priority:
         lower_priority(p.pid)
     CHILDREN.add(p)
+    if background:
+        BACKGROUND.add(p)
     try:
+        while background:
+            try:
+                out, err = p.communicate(timeout=1)
+                return p.returncode, out, err
+            except subprocess.TimeoutExpired:
+                timeout -= 0 if BACKGROUND.paused else 1
+                if timeout <= 0:
+                    raise
         out, err = p.communicate(input=input_bytes, timeout=timeout)
         return p.returncode, out, err
     except subprocess.TimeoutExpired:
-        kill_tree(p)
+        kill_tree(p, hard=True)
         return -9, b"", b"timeout"
     finally:
+        if background:
+            BACKGROUND.remove(p)
         CHILDREN.remove(p)
 
 
@@ -1820,7 +1865,7 @@ def normalise_probe(data: dict[str, Any], path: Path | None = None) -> dict[str,
 
 
 def keyframe_table(ff: FFmpeg, path: Path, cache: Path, timeout: float = 600,
-                   stream: str = "V:0") -> list[float] | None:
+                   stream: str = "V:0", background: bool = False) -> list[float] | None:
     """Return video keyframe times (seconds, relative to start_time), cached on disk."""
     if cache.exists():
         with contextlib.suppress(ValueError, OSError):
@@ -1829,7 +1874,7 @@ def keyframe_table(ff: FFmpeg, path: Path, cache: Path, timeout: float = 600,
         return None
     rc, out, _ = run_capture([ff.ffprobe, "-v", "error", "-select_streams", stream, "-show_entries",
                               "packet=pts_time,flags", "-of", "csv=p=0", long_path(path)],
-                             timeout=timeout, low_priority=True)
+                             timeout=timeout, low_priority=True, background=background)
     if rc != 0:
         return None
     kfs: list[float] = []
@@ -2236,6 +2281,7 @@ class Scanner:
         self._kf_q: queue.PriorityQueue[tuple[int, float, str, Path, Path]] = queue.PriorityQueue()
         self._kf_thread: threading.Thread | None = None
         self._kf_prio: dict[str, int] = {}
+        self._kf_failed: dict[Path, float] = {}  # cache file → when the build last failed (AVI without timestamps …)
         self._manual = False
         self._flag_lock = threading.Lock()
 
@@ -2279,6 +2325,8 @@ class Scanner:
                 self._manual = False
                 full, self._full = self._full, False
             first = False
+            if not manual and PLAT.is_termux and self.app.hls.bg_blocked():
+                continue  # phones: walking the storage every minute disturbs the running stream
             try:
                 self.scan_all(full, manual=manual)
             except Exception:  # pragma: no cover
@@ -2618,9 +2666,13 @@ class Scanner:
 
     def _probe_worker(self) -> None:
         while not self._stop.is_set():
-            _prio, _, iid = self.probe_q.get()
+            prio, ts, iid = self.probe_q.get()
             if not iid:
                 break
+            if prio >= 5 and self.app.hls.bg_blocked():
+                self.probe_q.put((prio, ts, iid))
+                self._stop.wait(2)
+                continue
             with self._qlock:
                 self._queued.discard(iid)
             try:
@@ -2713,7 +2765,7 @@ class Scanner:
         except OSError:
             return
         cache = self.app.paths.keyframes / f"{stable_id(iid, st.st_size, st.st_mtime_ns)}.json"
-        if cache.exists():
+        if cache.exists() or self.keyframes_failed(cache):
             return
         with self._qlock:
             cur = self._kf_prio.get(iid)
@@ -2729,10 +2781,18 @@ class Scanner:
             return
         self._kf_q.put((prio, time.time(), iid, path, cache))
 
+    def keyframes_failed(self, cache: Path) -> bool:
+        """The table could not be built recently: don't read the whole file again on every visit."""
+        return time.time() - self._kf_failed.get(cache, 0) < 3600
+
+    def _build_keyframes(self, path: Path, cache: Path, background: bool = False) -> None:
+        if not cache.exists() and not keyframe_table(self.app.ff, path, cache, background=background) \
+                and not self._stop.is_set():
+            self._kf_failed[cache] = time.time()
+
     def _kf_one(self, iid: str, path: Path, cache: Path) -> None:
         try:
-            if not cache.exists():
-                keyframe_table(self.app.ff, path, cache)
+            self._build_keyframes(path, cache)
         except Exception as e:  # noqa: BLE001
             log.debug("keyframe build %s failed: %s", iid, e)
         finally:
@@ -2751,13 +2811,12 @@ class Scanner:
                     self._kf_running.discard(iid)
                     self._kf_prio.pop(iid, None)
                 continue
-            if prio > 1 and self.app.setting("pause_bg_while_streaming") and self.app.hls.active_streams() > 0:
+            if prio > 1 and self.app.hls.bg_blocked():
                 self._kf_q.put((prio, ts, iid, path, cache))  # background work waits; user-requested work doesn't
                 self._stop.wait(2)
                 continue
             try:
-                if not cache.exists():
-                    keyframe_table(self.app.ff, path, cache)
+                self._build_keyframes(path, cache, background=prio > 1)
             except Exception as e:  # noqa: BLE001
                 log.debug("keyframe warmup %s failed: %s", iid, e)
             finally:
@@ -2811,7 +2870,7 @@ class ArtworkWorker:
             if not iid:
                 break
             # pause low-priority background work while streams are active (setting); urgent jobs still run
-            if prio > 3 and self.app.setting("pause_bg_while_streaming") and self.app.hls.active_streams() > 0:
+            if prio > 3 and self.app.hls.bg_blocked():
                 q.put((prio, ts, iid, job))
                 self._stop.wait(2)
                 continue
@@ -2824,7 +2883,7 @@ class ArtworkWorker:
                 if job == "art":
                     self.process(iid)
                 elif job == "trick":
-                    self.make_trickplay(iid)
+                    self.make_trickplay(iid, background=prio > 3)
             except Exception as e:  # pragma: no cover  # noqa: BLE001
                 log.warning("artwork %s/%s failed: %s", iid, job, e)
 
@@ -3031,7 +3090,7 @@ class ArtworkWorker:
                 return json.loads(p.read_text())
         return None
 
-    def make_trickplay(self, iid: str) -> None:
+    def make_trickplay(self, iid: str, background: bool = False) -> None:
         if self.trick_index(iid) is not None or not self.app.ff.ffmpeg or self.trick_status.get(iid) == "failed":
             return
         row, path = self._item_path(iid)
@@ -3050,7 +3109,7 @@ class ArtworkWorker:
                 "-i", long_path(path), "-an", "-sn", "-vf", vf, "-q:v", "6", str(d / "sheet_%03d.jpg")]
         threads = 1 if PLAT.is_termux else 2
         args[1:1] = ["-threads", str(threads)]
-        rc, _, err = run_capture(args, timeout=max(600, dur / 2), low_priority=True)
+        rc, _, err = run_capture(args, timeout=max(600, dur / 2), low_priority=True, background=background)
         sheets = sorted(d.glob("sheet_*.jpg"))
         if rc != 0 or not sheets:
             log.debug("trickplay failed %s: %s", iid, err[-300:])
@@ -3254,6 +3313,8 @@ class Library:
                  "(SELECT COUNT(*) FROM streams x WHERE x.item_id=i.id AND x.type='a') AS n_audio, "
                  "(SELECT COUNT(*) FROM streams x WHERE x.item_id=i.id AND x.type='s') AS n_subs")
 
+    AVAILABLE = "i.missing_at IS NULL AND i.library_id IN (SELECT id FROM libraries WHERE enabled=1 AND offline=0)"
+
     def __init__(self, app: App) -> None:
         self.app = app
         self.db = app.db
@@ -3324,8 +3385,7 @@ class Library:
 
     def base_where(self, profile: sqlite3.Row | None) -> tuple[str, list[Any]]:
         kc, ka = self._kids_clause(profile)
-        return ("i.missing_at IS NULL AND i.library_id IN (SELECT id FROM libraries WHERE enabled=1 AND offline=0)"
-                + kc), ka
+        return self.AVAILABLE + kc, ka
 
     def items(self, profile: sqlite3.Row, params: dict[str, str]) -> dict[str, Any]:
         pid = profile["id"]
@@ -3482,7 +3542,7 @@ class Library:
         if not row["series_id"]:
             return None
         return self.db.one(f"SELECT {self.ITEM_COLS} FROM items i LEFT JOIN series s ON s.id=i.series_id "
-                           "WHERE i.series_id=? AND i.missing_at IS NULL AND (i.season>? OR (i.season=? AND i.episode>?)) "
+                           f"WHERE i.series_id=? AND {self.AVAILABLE} AND (i.season>? OR (i.season=? AND i.episode>?)) "
                            "ORDER BY i.season, i.episode LIMIT 1",
                            (row["series_id"], row["season"] or 0, row["season"] or 0,
                             row["episode_end"] or row["episode"] or 0))
@@ -3490,7 +3550,7 @@ class Library:
     def prev_episode(self, row: sqlite3.Row) -> sqlite3.Row | None:
         if not row["series_id"]:
             return None
-        return self.db.one("SELECT id FROM items i WHERE i.series_id=? AND i.missing_at IS NULL AND (i.season<? OR "
+        return self.db.one(f"SELECT id FROM items i WHERE i.series_id=? AND {self.AVAILABLE} AND (i.season<? OR "
                            "(i.season=? AND i.episode<?)) ORDER BY i.season DESC, i.episode DESC LIMIT 1",
                            (row["series_id"], row["season"] or 0, row["season"] or 0, row["episode"] or 0))
 
@@ -3745,8 +3805,13 @@ def decide_playback(item: dict[str, Any], caps: dict[str, Any], opts: dict[str, 
         max_h = min(max_h or 99999, int(caps["maxHeight"]))
     if caps.get("maxBitrateKbps"):
         max_kbps = min(max_kbps or 10 ** 9, int(caps["maxBitrateKbps"]))
-    if opts.get("termux") and quality == "auto":
-        max_h = min(max_h or 99999, 720)
+    # Limits that apply only when the video has to be converted anyway: a phone can't encode 1080p for two hours
+    # without overheating, and the player lowers this further (autoQuality) when the server can't keep up.
+    # They must never *cause* a conversion: a file the TV can play is sent as it is.
+    enc_h, enc_kbps = (720, None) if opts.get("termux") and quality == "auto" else (None, None)
+    if quality == "auto" and QUALITY_PRESETS.get(caps.get("autoQuality") or "", (None, None))[0]:
+        ah, enc_kbps = QUALITY_PRESETS[caps["autoQuality"]]
+        enc_h = min(enc_h or 99999, ah or 99999)
     src_kbps = int((item.get("bitrate") or 0) / 1000)
 
     video_ok = True
@@ -3762,7 +3827,10 @@ def decide_playback(item: dict[str, Any], caps: dict[str, Any], opts: dict[str, 
         elif codec == "hevc" and (v.get("bitdepth") or 8) > 8 and "hevc10" not in cv:
             video_ok = False
             reasons.append("hevc10_unsupported")
-        if v.get("hdr") and not hdr_caps and opts.get("tonemap", True):
+        # tone-mapping runs far below real time on a phone: there, HDR10/HLG goes untouched to a client that
+        # decodes it (TVs map it themselves); only Dolby Vision needs conversion
+        soft_hdr = opts.get("termux") and video_ok and v.get("hdr") != "dv"
+        if v.get("hdr") and not hdr_caps and opts.get("tonemap", True) and not soft_hdr:
             video_ok = False
             reasons.append("hdr_tonemap")
         if v.get("hdr") == "dv" and "dv" not in hdr_caps and video_ok and codec == "hevc" and not hdr_caps:
@@ -3784,10 +3852,14 @@ def decide_playback(item: dict[str, Any], caps: dict[str, Any], opts: dict[str, 
     force = opts.get("force") or ""
 
     def result(method: str, video_mode: str | None, audio_mode: str) -> dict[str, Any]:
+        out_h, out_kbps = max_h, max_kbps
+        if video_mode == "transcode":
+            out_h = min(max_h or 99999, enc_h) if enc_h else max_h
+            out_kbps = min(max_kbps or 10 ** 9, enc_kbps) if enc_kbps else max_kbps
         return {"method": method, "reason": reasons or ["compatible"], "videoMode": video_mode,
                 "audioMode": audio_mode, "audioIndex": a_idx, "burnSubtitle": burn_idx,
-                "maxHeight": max_h if need_scale or video_mode == "transcode" else None,
-                "maxKbps": max_kbps}
+                "maxHeight": out_h if need_scale or video_mode == "transcode" else None,
+                "maxKbps": out_kbps}
 
     if not opts.get("ffmpeg"):
         reasons.append("ffmpeg_missing")
@@ -4080,6 +4152,9 @@ class HlsSession:
         self.sw_fallback = False
         self.error: str | None = None
         self.closed = False  # set by stop(): no job may be (re)started afterwards
+        self.simple_ended = False  # simple mode: its only encoder was stopped, the stream can't continue
+        self.video_served = False  # the player already holds an init segment of the current encoder
+        self.last_req: dict[str, int] = {}  # rendition → segment the player asked for most recently
         self.duration = float(info.get("duration") or 0)
         # the video playlist must end where the *video* ends: when audio runs longer, segments past the last frame
         # would be empty and the player stalls at the end (and never reaches the next episode)
@@ -4093,7 +4168,7 @@ class HlsSession:
         self.vsegs: list[tuple[float, float]] = []
         self.asegs = build_fixed_segments(self.duration)
         self.out_h = 0
-        self.hw = manager.app.ff.pick_hw(str(manager.app.setting("hwaccel")))
+        self.hw = None if item_id in manager.sw_items else manager.app.ff.pick_hw(str(manager.app.setting("hwaccel")))
         v = info.get("video") or {}
         if self.video_mode == "transcode":
             mh = decision.get("maxHeight")
@@ -4220,7 +4295,8 @@ class HlsSession:
         return ["-f", "hls", "-hls_time", f"{hls_time:g}", "-hls_segment_type", "fmp4",
                 "-hls_fmp4_init_filename", init_name, "-start_number", str(start_number),
                 "-hls_segment_filename", ff_out(outdir / f"{prefix}_%06d.m4s"),
-                "-hls_flags", "+independent_segments+temp_file", "-hls_list_size", "0",
+                "-hls_flags", "+independent_segments+temp_file",
+                "-hls_list_size", "3",  # ffmpeg's own playlist is unused: don't rewrite an ever-growing file per segment
                 "-hls_segment_options", "movflags=+frag_discont", ff_out(outdir / f"{prefix}.m3u8")]
 
     def video_filters(self, sw: bool) -> tuple[list[str], str, list[str]]:
@@ -4228,15 +4304,15 @@ class HlsSession:
         app = self.manager.app
         v = self.info.get("video") or {}
         filters: list[str] = []
+        mh = self.decision.get("maxHeight")
+        if mh and (v.get("height") or 0) > mh:
+            filters.append(f"scale=-2:{mh}")  # before tone-mapping: far fewer pixels to convert
         if v.get("hdr") and app.setting("tonemap"):
             if "zscale" in app.ff.filters and "tonemap" in app.ff.filters:
                 filters.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
                                "zscale=t=bt709:m=bt709:r=tv")
             elif "tonemap_opencl" in app.ff.filters:
                 pass
-        mh = self.decision.get("maxHeight")
-        if mh and (v.get("height") or 0) > mh:
-            filters.append(f"scale=-2:{mh}")
         sar = v.get("sar") or "1:1"
         if sar not in ("1:1", "0:1", "") and not mh:
             filters.append("scale=trunc(iw*sar/2)*2:ih,setsar=1")
@@ -4376,7 +4452,7 @@ class HlsSession:
     # --- job control --------------------------------------------------------
     def ensure_simple(self) -> TranscodeJob:
         with self.lock:
-            if self.closed:
+            if self.closed or self.simple_ended:
                 raise FileNotFoundError("session was stopped")
             job = self.jobs.get("simple")
             if job is not None and job.killed:
@@ -4425,6 +4501,15 @@ class HlsSession:
         self.jobs[rendition] = job
         return job
 
+    def ahead(self, rendition: str) -> int:
+        """How many units an encoder may run ahead of the player before it is paused."""
+        n = int(self.manager.app.setting("lookahead") or 12)
+        if rendition == "video" and self.video_mode == "copy":
+            return n * 3
+        if rendition == "video" and self.video_mode == "transcode":
+            return max(n, 40)  # ~2 minutes in reserve for when a warm phone/laptop slows down
+        return n
+
     def segment_units(self, rendition: str, seg: int) -> tuple[int, int]:
         """Units (GOP or segment indices) that make up the public segment ``seg``."""
         if rendition == "video" and self.video_mode == "copy":
@@ -4443,7 +4528,10 @@ class HlsSession:
         self.last_access = time.time()
         a, b = self.segment_units(rendition, seg)
         files = [self.unit_file(rendition, u) for u in range(a, b)]
-        lookahead = int(self.manager.app.setting("lookahead") or 12)
+        ahead = self.ahead(rendition)
+        # a gap the running encoder closes soon is waited for; beyond that (a seek) it is restarted there
+        reach = 5 if rendition == "video" and self.video_mode == "transcode" else max(2, ahead)
+        self.last_req[rendition] = seg
         deadline = time.time() + timeout
         retried = False
         while True:
@@ -4453,14 +4541,17 @@ class HlsSession:
                     if job is not None:
                         job.requested = b  # playhead proxy for throttling
                         job.last_request = time.time()
-                        if job.paused and job.head - b <= lookahead:
+                        if job.paused and job.head - b <= ahead // 2:
                             job.set_paused(False)
+                    if rendition == "video":
+                        self.video_served = True
                 return files
             if self.manager.get(self.id) is not self:
                 return None  # session was stopped/replaced while we waited
-            ahead = lookahead * 3 if rendition == "video" and self.video_mode == "copy" else lookahead
             with self.lock:
                 job = self.jobs.get(rendition)
+                if job is not None:
+                    job.update_head()
                 # ffmpeg may finish writing the last file between the all-exist check above and this scan
                 # (common on slow phones): nothing is missing any more, so loop round and serve it
                 missing = next((u for u, f in zip(range(a, b), files) if not f.exists()), None)
@@ -4468,14 +4559,23 @@ class HlsSession:
                     continue
                 restart = job is None or missing < job.start_seg or missing <= job.head or \
                     (job.finished and job.head < missing) or \
-                    missing > max(job.head, job.start_seg) + max(2, ahead)
+                    missing > max(job.head, job.start_seg) + reach
+                if restart and abs(self.last_req.get(rendition, seg) - seg) > 2:
+                    return None  # the player has moved on (seek): don't pull the encoder back to the old position
                 if job is not None and job.finished and job.returncode == 0 and not job.killed and \
                         job.start_seg <= missing and job.head < missing:
                     if retried:
                         return None  # past the real end of the stream: nothing more will be written
                     retried = True
                 elif job is not None and job.finished and job.returncode not in (0, None) and job.head < missing:
-                    if rendition == "video" and self.video_mode == "transcode" and self.hw and not self.sw_fallback:
+                    # an encoder that was killed half-way (Android does that) is simply restarted; one that
+                    # produces nothing at all doesn't work here
+                    if rendition == "video" and self.video_mode == "transcode" and self.hw and not self.sw_fallback \
+                            and job.head < job.start_seg:
+                        if self.video_served:
+                            # the player still uses the hardware encoder's init segment: it has to start a new session
+                            self.manager.sw_items.add(self.item_id)
+                            raise FileNotFoundError("hardware encoder failed")
                         self.sw_fallback = True
                         log.warning("HW encoder %s failed (%s) — falling back to software", self.hw,
                                     " ".join(job.stderr)[-200:])
@@ -4521,6 +4621,7 @@ class HlsSession:
 
     def init_file(self, rendition: str) -> Path | None:
         d = self.dir / ("video" if rendition == "video" else rendition)
+        failures = 0
         for _ in range(400):
             cands: list[tuple[float, Path]] = []
             for p in (d.glob("init_*.mp4") if d.exists() else []):
@@ -4529,12 +4630,23 @@ class HlsSession:
                     if st.st_size > 0:
                         cands.append((st.st_mtime, p))
             if cands:
+                if rendition == "video":
+                    self.video_served = True
                 return min(cands)[1]
             if self.manager.get(self.id) is not self:
                 return None
             # kick a job so the init segment gets written
             with self.lock:
                 job = self.jobs.get(rendition)
+                if job is not None and job.finished and job.returncode not in (0, None):
+                    failures += 1
+                    if rendition == "video" and self.video_mode == "transcode" and self.hw and not self.sw_fallback:
+                        log.warning("HW encoder %s failed (%s) — falling back to software", self.hw,
+                                    " ".join(job.stderr)[-200:])
+                        self.sw_fallback = True
+                    elif failures > 2:
+                        self.error = " ".join(job.stderr)[-300:] or "ffmpeg failed"
+                        return None
                 if job is None or job.finished:
                     self._restart(rendition, self.seg_at(rendition, self.start_hint))
             time.sleep(0.05)
@@ -4562,6 +4674,21 @@ class HlsManager:
         self.direct_active: dict[str, float] = {}
         self._sleep_on = False
         self._sleep_lock = threading.Lock()
+        self.sw_items: set[str] = set()  # items whose hardware encode failed mid-way
+
+    def bg_blocked(self) -> bool:
+        """Background work must wait: somebody is watching."""
+        return bool(self.app.setting("pause_bg_while_streaming")) and self.active_streams() > 0
+
+    def _drop_job(self, job: TranscodeJob) -> None:
+        """Stop an encoder that nobody needs right now; the session starts a new one on demand."""
+        with job.session.lock:
+            job.kill()
+            self.unregister_job(job)
+            if job.session.jobs.get(job.rendition) is job:
+                job.session.jobs.pop(job.rendition, None)
+                if job.rendition == "simple" and not (job.finished and job.returncode == 0):
+                    job.session.simple_ended = True
 
     def start(self) -> None:
         shutil.rmtree(self.app.paths.hls, ignore_errors=True)  # stale sessions from a previous run
@@ -4608,6 +4735,8 @@ class HlsManager:
             v.kill()
             if v.session.jobs.get(v.rendition) is v:
                 v.session.jobs.pop(v.rendition, None)
+                if v.rendition == "simple":
+                    v.session.simple_ended = True
 
     def create(self, item_id: str, path: Path, info: dict[str, Any], decision: dict[str, Any],
                start_time: float = 0.0, replace: str | None = None) -> HlsSession:
@@ -4623,7 +4752,7 @@ class HlsManager:
                 # instantly in simple mode while the table finishes for the next play / seek-heavy session
                 self.app.scanner.warm_keyframes(item_id, path, prio=0)
                 deadline = time.time() + 2.5
-                while not cache.exists() and time.time() < deadline:
+                while not cache.exists() and time.time() < deadline and not self.app.scanner.keyframes_failed(cache):
                     time.sleep(0.05)
             if cache.exists():
                 try:
@@ -4687,7 +4816,8 @@ class HlsManager:
         last_cleanup = 0.0
         while not self._stop.wait(0.5):
             now = time.time()
-            lookahead = int(self.app.setting("lookahead") or 12)
+            with contextlib.suppress(Exception):
+                BACKGROUND.set_paused(self.bg_blocked())
             with self.lock:
                 jobs = list(self.jobs)
                 sessions = list(self.sessions.values())
@@ -4697,12 +4827,9 @@ class HlsManager:
                     if not j.alive():
                         continue
                     if now - j.last_request > (300 if j.rendition == "simple" else 60):  # idle timeout
-                        j.kill()
-                        self.unregister_job(j)
-                        if j.session.jobs.get(j.rendition) is j:
-                            j.session.jobs.pop(j.rendition, None)
+                        self._drop_job(j)
                         continue
-                    ahead = lookahead * (3 if j.rendition == "video" and j.session.video_mode == "copy" else 1)
+                    ahead = j.session.ahead(j.rendition)
                     if j.head - j.requested > ahead:
                         j.set_paused(True)
                     elif j.paused and j.head - j.requested <= ahead // 2:
@@ -4715,13 +4842,27 @@ class HlsManager:
                 if now - t > 120:
                     self.direct_active.pop(k, None)
             self._update_sleep()
-            if now - last_cleanup > 60:
+            if now - last_cleanup > 20:
                 last_cleanup = now
                 with contextlib.suppress(Exception):
                     self.cleanup_cache()
 
+    def _keep_file(self, p: Path, ts: float, now: float) -> bool:
+        """True for a file of a running stream that the player may still need."""
+        s = next((x for x in list(self.sessions.values()) if p.is_relative_to(x.dir)), None)
+        if s is None:
+            return False
+        if not re.match(r"(seg|gop|s)_\d", p.name):
+            return True  # init segments and playlists: small, and the stream can't continue without them
+        job = s.jobs.get(p.parent.name)
+        if job is None or now - s.last_access > 120:
+            return p.parent.name == "simple" or now - ts < 300
+        unit = int(re.sub(r"\D", "", p.stem) or 0)
+        return job.requested - 6 <= unit <= max(job.head, job.requested) + 1
+
     def cleanup_cache(self) -> None:
-        """LRU cleanup of HLS segments (and generated images) to the configured limit."""
+        """Keep generated files within the configured limit *and* the free space of the disk: a whole film remuxed
+        into the cache used to fill up a phone after a while, and the stream then stopped."""
         limit = float(self.app.setting("cache_limit_gb") or 10) * 1024 ** 3
         files: list[tuple[float, int, Path]] = []
         total = 0
@@ -4733,17 +4874,18 @@ class HlsManager:
                         st = p.stat()
                         files.append((max(st.st_mtime, st.st_atime), st.st_size, p))
                         total += st.st_size
+        with contextlib.suppress(OSError):
+            du = shutil.disk_usage(self.app.paths.cache)
+            reserve = min(1.5 * 1024 ** 3, du.total * 0.05)
+            limit = min(limit, max(0.0, total + du.free - reserve))
         if total <= limit:
             return
-        files.sort()
-        active_dirs = {str(s.dir) for s in self.sessions.values() if time.time() - s.last_access < 120}
+        files.sort(key=lambda f: (not f[2].is_relative_to(self.app.paths.hls), f[0]))  # old video first, then images
         now = time.time()
         for ts, size, p in files:
             if total <= limit * 0.9:
                 break
-            # active session: keep init/playlist files and anything touched in the last 5 minutes
-            if any(str(p).startswith(d) for d in active_dirs) and (
-                    not p.name.startswith(("seg_", "gop_")) or now - ts < 300):
+            if self._keep_file(p, ts, now):
                 continue
             with contextlib.suppress(OSError):
                 p.unlink()
@@ -5666,7 +5808,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "application/json; charset=utf-8", status, headers=headers)
 
     def send_file(self, path: Path, ctype: str | None = None, cache: str = "no-store",
-                  disposition: str | None = None, extra: list[Path] | None = None) -> None:
+                  disposition: str | None = None, extra: list[Path] | None = None,
+                  on_chunk: Callable[[], None] | None = None) -> None:
         """Serve one file (or a concatenation) with Range, ETag and sendfile."""
         files = [path] + (extra or [])
         try:
@@ -5714,14 +5857,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "HEAD" or length == 0:
             return
-        self.connection.settimeout(120)
+        if on_chunk is None:
+            self.connection.settimeout(120)
+        else:
+            # A player whose buffer is full (or that is paused) simply stops reading, often for many minutes. Closing
+            # the connection then breaks playback on TVs. Keep it; TCP keep-alive detects a device that is gone.
+            self.connection.settimeout(6 * 3600)
+            with contextlib.suppress(OSError):
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                for opt, val in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 15), ("TCP_KEEPCNT", 6)):
+                    if hasattr(socket, opt):
+                        self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
         try:
-            self._send_ranges(files, sizes, start, length)
+            self._send_ranges(files, sizes, start, length, on_chunk)
         finally:
             with contextlib.suppress(OSError):
                 self.connection.settimeout(self.timeout)
 
-    def _send_ranges(self, files: list[Path], sizes: list[int], start: int, length: int) -> None:
+    def _send_ranges(self, files: list[Path], sizes: list[int], start: int, length: int,
+                     on_chunk: Callable[[], None] | None = None) -> None:
         offset = start
         remaining = length
         base = 0
@@ -5734,7 +5888,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             local_off = offset - base
             n = min(fsize - local_off, remaining)
             with open(long_path(f), "rb") as fh:
-                self._sendfile(fh, local_off, n)
+                step = n if on_chunk is None else 2 * 1024 * 1024
+                for off in range(local_off, local_off + n, step):
+                    self._sendfile(fh, off, min(step, local_off + n - off))
+                    if on_chunk is not None:
+                        on_chunk()
+                    if self.close_connection:
+                        return
             offset += n
             remaining -= n
             base += fsize
@@ -6198,6 +6358,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sess.prestart()
             resp.update({"sessionId": sess.id, "url": f"/api/v1/hls/{iid}/{sess.id}/master.m3u8", "mode": sess.mode,
                          "timeOffset": sess.start_time, "videoMode": sess.video_mode,
+                         "outHeight": sess.out_h if sess.video_mode == "transcode" else None,
                          "hw": None if sess.video_mode != "transcode" or sess.sw_fallback else sess.hw})
         ch = [{"title": c_["title"], "start": c_["start_s"], "end": c_["end_s"]} for c_ in app.db.q(
             "SELECT * FROM chapters WHERE item_id=? ORDER BY idx", (iid,))]
@@ -6221,7 +6382,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         resp["item"] = lib.cards([r2], prof["id"])[0] if r2 else None
         resp["next"] = lib.cards([nxt], prof["id"])[0] if nxt else None
         if nxt:
-            self._warm_item(nxt["id"], 1)  # next episode starts instantly too
+            self._warm_item(nxt["id"], 2 if PLAT.is_termux else 1)  # next episode starts instantly too
         resp["prevId"] = prv["id"] if prv else None
         log.info("Playback %s: %s (%s)", row["rel_path"], dec["method"], ",".join(dec["reason"]))
         self.send_json(resp)
@@ -6241,7 +6402,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.suffix.lower() == ".mov":
             ctype = "video/mp4"
         fname = urllib.parse.quote(path.name)
-        self.send_file(path, ctype, cache="private, max-age=3600", disposition=f"inline; filename*=UTF-8''{fname}")
+        self.send_file(path, ctype, cache="private, max-age=3600", disposition=f"inline; filename*=UTF-8''{fname}",
+                       on_chunk=lambda: self.app.hls.touch_direct(iid))
 
     @route("GET", r"/api/v1/hls/([0-9a-f]{16})/([A-Za-z0-9]{6,20})/([A-Za-z0-9_.]+)")
     def h_hls(self, iid: str, sid: str, name: str) -> None:
@@ -6322,6 +6484,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except FileNotFoundError:
                 raise HTTPError(404, "session_gone", "Playback session was stopped") from None
             if p is None:
+                if s.error:
+                    raise HTTPError(500, "ffmpeg_failed", s.error)
                 raise HTTPError(503, "not_ready", "Init segment not ready", {"Retry-After": "1"})
             return self.send_file(p, "video/mp4", cache="private, max-age=3600")
         m = re.fullmatch(r"seg_(video|audio_\d+)_(\d+)\.m4s", name)
@@ -6414,6 +6578,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             s = self.app.hls.get(str(b["sessionId"]))
             if s is not None:
                 s.last_access = time.time()
+        elif state == "playing":
+            self.app.hls.touch_direct(iid)  # direct play: the TV may have buffered minutes ahead without a request
         if state in ("ended", "stopped", "paused"):
             self.app.events.publish("progress.updated", {"profileId": prof["id"], "itemId": iid})
         self.send_json({"ok": True, "watched": bool(watched)})
@@ -6455,8 +6621,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def h_settings_get(self) -> None:
         prof = self.profile()
         vals = self.app.db.all_settings(f"profile:{prof['id']}")
-        if vals.get("tmdb_key"):
-            vals["tmdb_key"] = "••••" + str(vals["tmdb_key"])[-4:]
+        for spec in SETTINGS_SPEC:
+            if spec["type"] == "secret" and vals.get(spec["key"]):
+                vals[spec["key"]] = "••••" + str(vals[spec["key"]])[-4:]
         self.send_json({"values": vals, "admin": self.is_admin(), "profileId": prof["id"]})
 
     @route("PUT", r"/api/v1/settings")
@@ -6502,7 +6669,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     @route("GET", r"/api/v1/settings/export", admin=True)
     def h_settings_export(self) -> None:
-        data = {"version": VERSION, "settings": [dict(r) for r in self.app.db.q("SELECT * FROM settings")],
+        # tokens and API keys stay on this server: export files get shared and backed up elsewhere
+        settings = [dict(r) for r in self.app.db.q("SELECT * FROM settings")
+                    if SPEC_BY_KEY.get(r["key"], {}).get("type") != "secret"]
+        data = {"version": VERSION, "settings": settings,
                 "libraries": [dict(r) for r in self.app.db.q("SELECT path,type,name,enabled FROM libraries")]}
         self.send_bytes(json.dumps(data, indent=2).encode(), "application/json",
                         headers={"Content-Disposition": "attachment; filename=localflix-settings.json"})
@@ -6644,7 +6814,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             p = p.resolve()
         except OSError:
             raise HTTPError(400, "bad_path", "Invalid path") from None
-        if any(str(p).lower().startswith(b.lower()) for b in blocked if b != "/") and str(p) not in ("/",):
+        low = os.path.normcase(str(p))
+        if any(low == os.path.normcase(b) or low.startswith(os.path.normcase(b) + os.sep) for b in blocked) and \
+                not (low == "/run/media" or low.startswith("/run/media/")):  # external drives on Fedora/Arch
             raise HTTPError(403, "blocked", "System folder")
         if not p.is_dir():
             raise HTTPError(404, "not_found", "Folder not found")
@@ -7883,11 +8055,23 @@ DECISION_CASES: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], 
     ("audio only mkv flac tv", _mk_item("mkv", video=False, audio=("flac",)), OLD_TV, {}, "remux", None),
     ("av1 mp4 chrome", _mk_item(vcodec="av1", profile="Main"), CHROME, {}, "direct", None),
     ("av1 mkv old tv", _mk_item("mkv", "av1", "Main"), OLD_TV, {}, "transcode", "transcode"),
-    ("termux auto caps 720", _mk_item(h=1080), CHROME, {"termux": True}, "transcode", "transcode"),
+    ("termux auto hevc hdr is not tone-mapped on the phone",
+     _mk_item("mkv", "hevc", "Main 10", 10, 2160, hdr="hdr10"),
+     dict(CHROME, video=["h264", "hevc", "hevc10"]), {"termux": True}, "remux", "copy"),
+    ("termux auto never converts a playable file", _mk_item(h=1080), CHROME, {"termux": True}, "direct", None),
 ]
 
 
 class TestDecision(unittest.TestCase):
+    def test_auto_quality(self) -> None:
+        opts = dict(OPTS, termux=True, force="transcode")
+        d = decide_playback(_mk_item(), dict(CHROME, autoQuality="480p"), opts)
+        self.assertEqual((d["maxHeight"], d["maxKbps"]), (480, 1500))
+        self.assertEqual(decide_playback(_mk_item(), CHROME, opts)["maxHeight"], 720)
+        # it never turns a playable file into a conversion
+        d = decide_playback(_mk_item(), dict(CHROME, autoQuality="480p"), OPTS)
+        self.assertEqual(d["method"], "direct")
+
     def test_matrix(self) -> None:
         self.assertGreaterEqual(len(DECISION_CASES), 30)
         for name, item, caps, opt_over, method, vmode in DECISION_CASES:
@@ -8214,6 +8398,60 @@ class TestServerAPI(unittest.TestCase):
         self.assertAlmostEqual(tf[0] / ts, TRANSCODE_SEG, delta=0.15)
         self.req(f"/api/v1/hls/{pb['sessionId']}", "DELETE")
 
+    def _transcode_session(self) -> HlsSession:
+        it = self.item_by("Big Test Movie")
+        row = self.app.db.one("SELECT i.*, l.path AS lib_path FROM items i JOIN libraries l ON l.id=i.library_id "
+                              "WHERE i.id=?", (it["id"],))
+        assert row is not None
+        info = json.loads(row["probe_json"])
+        dec = decide_playback(dict(info, size=row["size"]), CHROME, dict(OPTS, force="transcode"))
+        dec["clientAudio"] = []
+        return self.app.hls.create(it["id"], Path(row["lib_path"]) / row["rel_path"], info, dec)
+
+    def test_05b_stream_survives_trouble(self) -> None:
+        if not self.has_ff:
+            self.skipTest("ffmpeg missing")
+        s = self._transcode_session()
+        try:
+            self.assertTrue(s.get_segment("video", 0))
+            # Android killed the encoder half-way: the next segment still arrives
+            s.jobs["video"].kill()
+            shutil.rmtree(s.dir / "video")
+            self.assertTrue(s.get_segment("video", 1))
+            # disk (almost) full: what was watched goes, what the player needs next stays
+            last = len(s.vsegs) - 1
+            self.assertTrue(s.get_segment("video", last))
+            job = s.jobs["video"]
+            job.requested = last + 20
+            old = s.unit_file("video", last)
+            now = time.time()
+            self.assertFalse(self.app.hls._keep_file(old, now, now))
+            job.requested = last
+            self.assertTrue(self.app.hls._keep_file(old, now, now))
+            self.assertTrue(self.app.hls._keep_file(s.dir / "video" / "init_0.mp4", now, now))
+        finally:
+            self.app.hls.stop_session(s.id)
+
+    def test_05c_background_waits_for_stream(self) -> None:
+        if PLAT.is_windows:
+            self.skipTest("uses a POSIX sleep")
+        self.app.hls.touch_direct("0" * 16)  # somebody is watching
+        BACKGROUND.set_paused(True)
+        try:
+            t0 = time.time()
+            threading.Timer(1.5, self.app.hls.direct_active.clear).start()
+            rc, out, _ = run_capture([sys.executable, "-c", "print('ok')"], timeout=20, background=True)
+            self.assertEqual((rc, out.strip()), (0, b"ok"))
+            self.assertGreater(time.time() - t0, 1.0)
+        finally:
+            self.app.hls.direct_active.clear()
+        # direct play without any request: progress reports keep the stream "active"
+        it = self.item_by("Big Test Movie")
+        self.app.hls.direct_active.clear()
+        self.req("/api/v1/progress", "POST", {"itemId": it["id"], "position": 5, "duration": 12, "state": "playing"})
+        self.assertGreater(self.app.hls.active_streams(), 0)
+        self.app.hls.direct_active.clear()
+
     def test_06_subtitles(self) -> None:
         if not self.has_ff:
             self.skipTest("ffmpeg unavailable")
@@ -8271,6 +8509,18 @@ class TestServerAPI(unittest.TestCase):
         finally:
             self.app.db.set_setting("require_password", False)
             self.app.db.x("DELETE FROM kv WHERE key='auth_hash'")
+            self.app.invalidate_settings()
+
+    def test_10a_secrets_stay_secret(self) -> None:
+        self.app.db.set_setting("duckdns_token", "super-secret-token-1234")
+        self.app.invalidate_settings()
+        try:
+            for path in ("/api/v1/settings", "/api/v1/settings/export"):
+                st, _, raw = self.req(path, raw=True)
+                self.assertEqual(st, 200)
+                self.assertNotIn(b"super-secret", raw)
+        finally:
+            self.app.db.x("DELETE FROM settings WHERE key='duckdns_token'")
             self.app.invalidate_settings()
 
     def test_10_settings(self) -> None:
@@ -8606,6 +8856,9 @@ def cmd_https(args: argparse.Namespace, paths: Paths) -> int:
     return 0
 
 
+TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+
+
 def _can_open_browser() -> bool:
     if PLAT.is_docker:
         return False
@@ -8626,16 +8879,12 @@ def open_in_browser(url: str) -> bool:
         except OSError:
             return False
 
-    termux_prefix = "/data/data/com.termux/files/usr"
     if PLAT.is_termux:
-        # Inside proot-distro the Termux tools only work with Termux's own environment (PREFIX, PATH, no proot
-        # LD_PRELOAD), so run them with it, and check the exit code so a failing launcher falls through to the next.
-        env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
-        env.update(PREFIX=termux_prefix, HOME=os.environ.get("HOME", "/data/data/com.termux/files/home"),
-                   PATH=f"{termux_prefix}/bin:/system/bin:" + os.environ.get("PATH", ""))
-        for cmd in (["termux-open-url", url], [f"{termux_prefix}/bin/termux-open-url", url],
-                    ["termux-open", url], [f"{termux_prefix}/bin/termux-open", url],
-                    [f"{termux_prefix}/bin/am", "start", "-a", "android.intent.action.VIEW", "-d", url],
+        # check the exit code so a failing launcher falls through to the next
+        env = termux_env()
+        for cmd in (["termux-open-url", url], [f"{TERMUX_PREFIX}/bin/termux-open-url", url],
+                    ["termux-open", url], [f"{TERMUX_PREFIX}/bin/termux-open", url],
+                    [f"{TERMUX_PREFIX}/bin/am", "start", "-a", "android.intent.action.VIEW", "-d", url],
                     ["/system/bin/am", "start", "-a", "android.intent.action.VIEW", "-d", url]):
             if not (shutil.which(cmd[0]) or os.path.exists(cmd[0])):
                 continue
@@ -8656,6 +8905,28 @@ def open_in_browser(url: str) -> bool:
         return bool(webbrowser.open(url, new=2))
     except webbrowser.Error:
         return False
+
+
+def termux_env() -> dict[str, str]:
+    """Environment for Termux's own tools: inside proot-distro they need Termux's PREFIX/PATH and no proot LD_PRELOAD."""
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
+    env.update(PREFIX=TERMUX_PREFIX, HOME=os.environ.get("HOME", "/data/data/com.termux/files/home"),
+               PATH=f"{TERMUX_PREFIX}/bin:/system/bin:" + os.environ.get("PATH", ""))
+    return env
+
+
+def termux_wake_lock(on: bool) -> bool:
+    """Keep the phone's CPU and Wi-Fi awake while serving: without it Android slows both down soon after the
+    screen turns off and the video on the TV starts to stutter."""
+    name = "termux-wake-lock" if on else "termux-wake-unlock"
+    for exe in (shutil.which(name), f"{TERMUX_PREFIX}/bin/{name}"):
+        if exe and os.path.exists(exe):
+            for env in (None, termux_env()):
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    if subprocess.run([exe], check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, env=env, timeout=15, **popen_kwargs(False)).returncode == 0:
+                        return True
+    return False
 
 
 def cmd_serve(args: argparse.Namespace, paths: Paths) -> int:
@@ -8700,9 +8971,12 @@ def cmd_serve(args: argparse.Namespace, paths: Paths) -> int:
     app.start_background()
     app.advertise_mdns()
     print_banner(app)
-    if PLAT.is_termux and shutil.which("termux-wake-lock"):
-        with contextlib.suppress(OSError):
-            subprocess.Popen(["termux-wake-lock"], **popen_kwargs(False))
+    if PLAT.is_termux:
+        def _awake() -> None:
+            if not termux_wake_lock(True):
+                log.warning("Could not get a wake lock: streaming may stutter once the phone's screen is off. "
+                            "Tap 'Acquire wakelock' in the Termux notification")
+        threading.Thread(target=_awake, name="wakelock", daemon=True).start()
     if not args.no_open and _can_open_browser():
         # open the LAN address (the same one phones/TVs use), straight to the home page
         base = (app.urls() or [f"{'https' if app.tls else 'http'}://localhost:{app.port}"])[0]
@@ -8723,9 +8997,8 @@ def cmd_serve(args: argparse.Namespace, paths: Paths) -> int:
     finally:
         app.stop()
         CHILDREN.kill_all()
-        if PLAT.is_termux and shutil.which("termux-wake-unlock"):
-            with contextlib.suppress(OSError):
-                subprocess.Popen(["termux-wake-unlock"], **popen_kwargs(False))
+        if PLAT.is_termux and not app._restart_flag:
+            termux_wake_lock(False)
         with contextlib.suppress(Exception):
             app.httpd.server_close()  # type: ignore[union-attr]
         app.db.close_all()
@@ -9670,7 +9943,7 @@ var I18N = {
   'p.audio': 'Audio', 'p.subs': 'Subtitles', 'p.off': 'Off', 'p.speed': 'Speed', 'p.quality': 'Quality', 'p.episodes': 'Episodes', 'p.chapters': 'Chapters',
   'p.normal': 'Normal', 'p.auto': 'Auto', 'p.original': 'Original', 'p.skipintro': 'Skip Intro', 'p.skipcredits': 'Skip Credits', 'p.next': 'Next episode',
   'p.nextin': 'Next episode in {0}', 'p.watchcredits': 'Watch credits', 'p.resume': 'Resume from {0}?', 'p.fromstart': 'Start from beginning', 'p.preparing': 'Preparing stream…',
-  'p.preparingpct': 'Preparing stream… {0}%', 'p.buffering': 'Buffering…', 'p.compat': 'Switching to compatible mode…', 'p.error': 'Playback error', 'p.trytranscode': 'Try transcoding',
+  'p.preparingpct': 'Preparing stream… {0}%', 'p.buffering': 'Buffering…', 'p.lowerq': 'The server can’t keep up — continuing in {0}', 'p.compat': 'Switching to compatible mode…', 'p.error': 'Playback error', 'p.trytranscode': 'Try transcoding',
   'p.endseries': "You've finished the series", 'p.sleep': 'Sleep timer', 'p.sleepoff': 'Off', 'p.sleepend': 'End of episode', 'p.still': 'Are you still watching?',
   'p.continue': 'Continue watching', 'p.delay': 'Subtitle delay', 'p.size': 'Size', 'p.fit': 'Video fit', 'p.fitf': 'Fit', 'p.fillf': 'Fill', 'p.stretch': 'Stretch', 'p.crop': '21:9 crop',
   'p.stats': 'Stats', 'p.method.direct': 'Direct Play', 'p.method.remux': 'Direct Stream', 'p.method.transcode': 'Transcoding', 'p.shortcuts': 'Keyboard shortcuts',
@@ -9729,7 +10002,7 @@ var I18N = {
   'p.audio': 'ऑडियो', 'p.subs': 'सबटाइटल', 'p.off': 'बंद', 'p.speed': 'गति', 'p.quality': 'गुणवत्ता', 'p.episodes': 'एपिसोड', 'p.chapters': 'अध्याय',
   'p.normal': 'सामान्य', 'p.auto': 'स्वचालित', 'p.original': 'मूल', 'p.skipintro': 'इंट्रो छोड़ें', 'p.skipcredits': 'क्रेडिट छोड़ें', 'p.next': 'अगला एपिसोड',
   'p.nextin': 'अगला एपिसोड {0} में', 'p.watchcredits': 'क्रेडिट देखें', 'p.resume': '{0} से जारी रखें?', 'p.fromstart': 'शुरू से चलाएँ', 'p.preparing': 'स्ट्रीम तैयार हो रही है…',
-  'p.preparingpct': 'स्ट्रीम तैयार हो रही है… {0}%', 'p.buffering': 'बफ़र हो रहा है…', 'p.compat': 'संगत मोड पर स्विच हो रहा है…', 'p.error': 'प्लेबैक त्रुटि', 'p.trytranscode': 'ट्रांसकोडिंग आज़माएँ',
+  'p.preparingpct': 'स्ट्रीम तैयार हो रही है… {0}%', 'p.buffering': 'बफ़र हो रहा है…', 'p.lowerq': 'सर्वर धीमा पड़ रहा है — {0} में जारी है', 'p.compat': 'संगत मोड पर स्विच हो रहा है…', 'p.error': 'प्लेबैक त्रुटि', 'p.trytranscode': 'ट्रांसकोडिंग आज़माएँ',
   'p.endseries': 'आपने सीरीज़ पूरी कर ली', 'p.sleep': 'स्लीप टाइमर', 'p.sleepoff': 'बंद', 'p.sleepend': 'एपिसोड के अंत में', 'p.still': 'क्या आप अभी भी देख रहे हैं?',
   'p.continue': 'देखना जारी रखें', 'p.delay': 'सबटाइटल विलंब', 'p.size': 'आकार', 'p.fit': 'वीडियो फ़िट', 'p.fitf': 'फ़िट', 'p.fillf': 'भरें', 'p.stretch': 'खींचें', 'p.crop': '21:9 क्रॉप',
   'p.stats': 'आँकड़े', 'p.method.direct': 'डायरेक्ट प्ले', 'p.method.remux': 'डायरेक्ट स्ट्रीम', 'p.method.transcode': 'ट्रांसकोडिंग', 'p.shortcuts': 'कीबोर्ड शॉर्टकट',
@@ -11262,7 +11535,7 @@ function open(id, q) {
   P = { id: id, els: els, video: els.video, root: els.root, offset: 0, pb: null, hls: null, cues: [], subIndex: null, audioIndex: null, quality: null,
     fallback: 0, subDelay: settings().sub_delay_ms || 0, remaining: !!store('remaining'), ended: false, menu: null, nextShown: false, countdown: null,
     sleepAt: null, sleepEnd: false, stats: !!settings().stats_overlay, fit: store('fit') || 'contain', netRetries: 0, mediaRetries: 0, startPos: 0,
-    jobPct: null, waitingSince: 0, lastCueKey: '', focusBefore: document.activeElement, speedHold: null };
+    jobPct: null, waitingSince: 0, autoQ: null, soft: 0, rebuf: [], prog: { ct: -1, since: 0 }, seekAt: 0, softAt: 0, lastCueKey: '', focusBefore: document.activeElement, speedHold: null };
   document.body.appendChild(els.root);
   document.body.style.overflow = 'hidden';
   document.documentElement.style.overflow = 'hidden';
@@ -11304,7 +11577,7 @@ function begin(start) {
 }
 function negotiate(o) {
   o = o || {};
-  var caps = detectCaps(P.video);
+  var caps = P.caps = detectCaps(P.video);
   var body = {};
   Object.keys(caps).forEach(function (k) { body[k] = caps[k]; });
   body.startTime = o.startTime || 0;
@@ -11315,6 +11588,7 @@ function negotiate(o) {
   else body.subtitleIndex = 'auto';
   if (o.force) body.force = o.force; else if (P.force) body.force = P.force;
   body.quality = o.quality || P.quality || null;
+  if (P.autoQ) body.autoQuality = P.autoQ;
   if (P.pb && P.pb.sessionId) body.replaceSession = P.pb.sessionId;
   var myP = P, seq = P.negSeq = (P.negSeq || 0) + 1;
   return api('/items/' + P.id + '/playback', { method: 'POST', body: body }).then(function (pb) {
@@ -11356,8 +11630,11 @@ function load(pb, start) {
     var nativeHls = v.canPlayType('application/vnd.apple.mpegurl') !== '';
     var preferNative = nativeHls && !(Hls && Hls.isSupported()) || (nativeHls && /iPhone|iPad|iPod/.test(navigator.userAgent) && !window.ManagedMediaSource);
     if (Hls && Hls.isSupported() && !preferNative) {
+      /* TVs have little memory for video: a smaller buffer avoids "quota exceeded" stalls with high-bitrate files */
+      var tvBuf = S.tv || (P.caps && P.caps.profile === 'tv');
       var hls = new Hls({
-        enableWorker: true, startFragPrefetch: true, backBufferLength: 30, maxBufferLength: 40, maxMaxBufferLength: 90, startPosition: localStart,
+        enableWorker: true, startFragPrefetch: true, backBufferLength: tvBuf ? 10 : 30, maxBufferLength: tvBuf ? 20 : 40,
+        maxBufferSize: (tvBuf ? 35 : 60) * 1000 * 1000, maxMaxBufferLength: 90, startPosition: localStart,
         capLevelToPlayerSize: false, abrEwmaDefaultEstimate: 5e6, preferManagedMediaSource: true, enableWebVTT: false, enableIMSC1: false,
         enableCEA708Captions: false, renderTextTracksNatively: false, fragLoadPolicy: { default: { maxTimeToFirstByteMs: 25000, maxLoadTimeMs: 60000,
           timeoutRetry: { maxNumRetry: 4, retryDelayMs: 0, maxRetryDelayMs: 0 }, errorRetry: { maxNumRetry: 6, retryDelayMs: 800, maxRetryDelayMs: 4000 } } },
@@ -11426,6 +11703,46 @@ function fallbackOrError(msg) {
     return;
   }
   showError(msg, false);
+}
+/* The video ran dry in the middle. The file itself plays fine, so keep the method: converting it now would only add
+   load (a phone server overheats and falls behind for good). */
+function onMidStall() {
+  if (P.pb.method === 'transcode' && lowerQuality()) return;
+  if (Date.now() - P.softAt > 300000) P.soft = 0;
+  P.softAt = Date.now();
+  if (++P.soft <= 3) { restart({}, true); return; }
+  P.soft = 0;
+  fallbackOrError(t('p.error') + ' (stalled)');
+}
+/* Automatic quality only: the server can't convert this video fast enough, so ask for a smaller picture. */
+function lowerQuality() {
+  var chosen = P.quality || settings().max_quality || 'auto', cur = P.pb.outHeight || 0;
+  if (chosen !== 'auto' || P.pb.method !== 'transcode') return false;
+  var q = cur > 720 ? '720p' : cur > 480 ? '480p' : cur > 360 ? '360p' : null;
+  if (!q) return false;
+  P.autoQ = q; P.rebuf = [];
+  toast(t('p.lowerq', q));
+  restart({}, true);
+  return true;
+}
+/* Watches the real playback position once a second. Events alone are not enough: some TV browsers never send
+   "waiting", others never send "playing" after a hiccup (which left the spinner up and triggered a false stall). */
+function watchProgress() {
+  if (!P || !P.pb) return;
+  var v = P.video, pr = P.prog, now = Date.now(), ct = v.currentTime;
+  if (!P.everPlayed || v.paused || v.seeking || v.ended || document.hidden) { pr.ct = ct; pr.since = 0; return; }
+  if (Math.abs(ct - pr.ct) > 0.01) {
+    var dry = pr.since ? now - pr.since : 0;
+    pr.ct = ct; pr.since = 0; P.waitingSince = 0; hideSpinner();
+    if (dry > 1500 && now - P.seekAt > 8000 + dry) {
+      P.rebuf = P.rebuf.filter(function (x) { return now - x < 180000; }); P.rebuf.push(now);
+      if (P.rebuf.length >= 2 || dry > 6000) lowerQuality();
+    }
+    return;
+  }
+  if (!pr.since) { pr.since = now; return; }
+  if (!P.waitingSince) P.waitingSince = pr.since;
+  if (now - pr.since > 1200 && !$('.spinner', P.els.center)) spinner(t('p.buffering'));
 }
 function restart(o, silent) {
   o = o || {};
@@ -11705,7 +12022,7 @@ function showError(msg, fatal) {
   var canTranscode = LF.S.info && LF.S.info.ffmpeg && LF.S.info.ffmpeg.available && !(P.pb && P.pb.method === 'transcode') && !fatal;
   var d = h('div.p-dialog', { role: 'alert' }, h('h3', t('p.error')), h('p', msg || ''),
     canTranscode ? h('button.btn.btn-primary', { 'data-autofocus': true, onclick: function () { d.remove(); P.fallback = 2; restart({ force: 'transcode' }); } }, t('p.trytranscode')) : null,
-    !fatal ? h('button.btn.btn-ghost', { onclick: function () { d.remove(); P.fallback = 0; P.force = null; restart({}); } }, t('b.retry')) : null,
+    !fatal ? h('button.btn.btn-ghost', { onclick: function () { d.remove(); P.fallback = 0; P.soft = 0; P.force = null; restart({}); } }, t('b.retry')) : null,
     h('button.btn.btn-ghost', { 'data-autofocus': !canTranscode ? true : null, onclick: function () { close(); } }, t('b.back')));
   P.root.appendChild(d);
   P.root.classList.remove('idle');
@@ -11760,7 +12077,7 @@ function menu(kind, fromSettings) {
     items.push(h('h4', t('p.quality')));
     var cur = P.quality || settings().max_quality || 'auto';
     [['auto', t('p.auto')], ['original', t('p.original')], ['1080p', '1080p'], ['720p', '720p'], ['480p', '480p'], ['360p', '360p']].forEach(function (q) {
-      items.push(opt(q[1], cur === q[0], function () { P.menuClose(); if (cur === q[0]) return; P.quality = q[0]; P.force = null; restart({ quality: q[0] }); }, q[0] === 'auto' ? t('p.method.' + pb.method) : null));
+      items.push(opt(q[1], cur === q[0], function () { P.menuClose(); if (cur === q[0]) return; P.quality = q[0]; P.force = null; P.autoQ = null; restart({ quality: q[0] }); }, q[0] === 'auto' ? t('p.method.' + pb.method) : null));
     });
   } else if (kind === 'chapters') {
     items.push(h('h4', t('p.chapters')));
@@ -11860,6 +12177,7 @@ function wire() {
   v.addEventListener('playing', function () { hideSpinner(); P.waitingSince = 0; P.everPlayed = true; P.mediaRetries = 0; P.restarts = 0; P.loading = false; P.pendingPos = null; showUi(); if (settings().auto_fullscreen && !LF.S.tv && !P.fsTried && !/Mobi/.test(navigator.userAgent)) { P.fsTried = true; if (!document.fullscreenElement) toggleFs(); } });
   v.addEventListener('waiting', function () { P.waitingSince = Date.now(); setTimeout(function () { if (P && P.waitingSince && Date.now() - P.waitingSince >= 350) spinner(P.pb && P.pb.method !== 'direct' ? t('p.preparing') : t('p.buffering')); }, 400); });
   v.addEventListener('canplay', function () { if (P) P.waitingSince = 0; if (!v.paused || (P && P.everPlayed)) hideSpinner(); });
+  v.addEventListener('seeking', function () { if (P) P.seekAt = Date.now(); });
   v.addEventListener('seeked', function () { if (P && !P.loading) P.pendingPos = null; });
   v.addEventListener('seeked', LF.debounce(function () { if (P) report('playing'); }, 800));
   v.addEventListener('timeupdate', tick);
@@ -11878,12 +12196,14 @@ function wire() {
     if (P.everPlayed && P.video.paused) { P.waitingSince = 0; return; }  /* paused by the user: not a stall */
     var limit = P.pb.method === 'transcode' ? 45000 : 25000, now = Date.now();
     var startStall = !P.everPlayed && P.loadAt && now - P.loadAt > limit;
-    var midStall = P.everPlayed && P.waitingSince && now - P.waitingSince > limit;
+    var midStall = P.everPlayed && P.waitingSince && now - P.waitingSince > 20000;
     if (!startStall && !midStall) return;
     P.loadAt = now; P.waitingSince = 0;
-    if (P.hls) { try { P.hls.startLoad(); } catch (e) { /* ignore */ } }
+    if (midStall) { onMidStall(); return; }
+    if (lowerQuality()) return;
     fallbackOrError(t('p.error') + ' (stalled)');
   }, 2000);
+  P.progT = setInterval(watchProgress, 1000);
   P.rafT = setInterval(function () { if (P && !P.video.paused && P.cues.length) renderSubs(false); }, 200);
   if (window.WebKitPlaybackTargetAvailabilityEvent) v.addEventListener('webkitplaybacktargetavailabilitychanged', function (e) { els.b.air.classList.toggle('hidden', e.availability !== 'available'); });
   if (v.remote && v.remote.watchAvailability) v.remote.watchAvailability(function (a) { if (P && P.pb && P.pb.method === 'direct') els.b.cast.classList.toggle('hidden', !a); }).catch(function () { /* unsupported */ });
@@ -12102,7 +12422,7 @@ function teardown(silent, keepFs) {
   if (!P) return;
   var p = P;
   if (!p.ended) report('stopped');
-  clearInterval(p.reportT); clearInterval(p.stallT); clearInterval(p.rafT); clearInterval(p.countdown); clearTimeout(p.idleT);
+  clearInterval(p.reportT); clearInterval(p.stallT); clearInterval(p.progT); clearInterval(p.rafT); clearInterval(p.countdown); clearTimeout(p.idleT);
   document.removeEventListener('visibilitychange', p.onVis);
   window.removeEventListener('pagehide', p.onHide);
   document.removeEventListener('fullscreenchange', p.onFs);

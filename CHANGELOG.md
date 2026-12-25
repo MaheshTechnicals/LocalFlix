@@ -2,6 +2,31 @@
 
 All notable changes to LocalFlix are listed here. Versions follow [semantic versioning](https://semver.org).
 
+## 1.4.3 — 2026-12-25
+
+**Fixed: video on the TV starts to stutter after a while when the server runs on a phone**
+- With quality on *Auto*, a phone server converted **every** film above 720p, even files the TV can play as they are. The phone got hot, slowed down and fell behind. It now sends playable files untouched; the 720p limit only applies when a conversion is unavoidable. HDR10/HLG is no longer tone-mapped on the phone when the TV can decode it.
+- Direct play: 60 seconds after the last request the server thought nobody was watching and started seek-preview and scan work in the middle of the film. Background jobs now stay frozen for as long as something is playing.
+- Direct play: a TV with a full buffer, or on pause for two minutes, lost its connection. It is now kept open.
+- When a conversion can't keep up, the player lowers *Auto* quality by itself (720p → 480p → 360p). A stalled video is resumed with the same method instead of being forced into a (much heavier) conversion.
+- False stalls: TV browsers that don't report "playing" after a hiccup triggered the stall handling while the film was running fine.
+- Smaller buffers on TVs, which have little memory for video.
+- The stream cache now respects the free space of the device and removes the part already watched, so a long film can't fill up the phone.
+- The wake lock is also taken inside proot-distro, with a warning in the log when it isn't available.
+
+**Fixed: seeking**
+- Seeking while a converted video was still loading could make two requests restart the encoder against each other hundreds of times, ending in an error after 20 seconds.
+- A hardware encoder that Android kills half-way is restarted instead of switching to software for good; one that fails at the start falls back to software right away.
+- Simple HLS mode no longer starts again from the beginning after a long suspend.
+
+**Security**
+- The DuckDNS token was sent in plain text to every device that opened Settings. It is masked now, and settings exports no longer contain tokens or API keys.
+
+**Other fixes**
+- The folder picker can open `/run/media` (USB drives on Fedora and Arch).
+- "Next episode" no longer suggests files from disabled or unplugged libraries.
+- Files whose keyframes can't be read are no longer read in full on every visit.
+
 ## 1.4.2 — 2026-11-24 (open-source release)
 
 ### Fixed

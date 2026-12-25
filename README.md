@@ -372,7 +372,7 @@ Logs are in `<settings folder>/logs`.
 1. **Keep it running:** `sh start-termux.sh` takes a wake-lock automatically. Also open Android Settings → Apps → Termux → Battery → **Unrestricted**.
 2. **Hotspot:** you can serve to a laptop or TV connected to the phone's hotspot. The banner lists every address.
 3. **Start on boot:** install **Termux:Boot**, open it once, then run `python localflix.py service install`.
-4. **Performance:** phones transcode slowly. Prefer MP4/H.264 files, or set *Max streaming quality* to 720p.
+4. **Performance:** keep *Max streaming quality* on **Auto**. Files your TV can play are sent as they are, which costs the phone almost nothing. A fixed limit such as 720p forces the phone to convert every larger film, and it will overheat. MP4 or MKV with H.264 or HEVC works best.
 5. **proot-distro (Debian/Ubuntu inside Termux):** this works too. LocalFlix opens the phone's browser through Termux.
 
 ---
